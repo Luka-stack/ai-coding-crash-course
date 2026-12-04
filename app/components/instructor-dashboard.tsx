@@ -1,7 +1,9 @@
 import { Link } from "react-router";
 import {
+  Award,
   BookOpen,
   CircleCheck,
+  ClipboardCheck,
   DollarSign,
   GraduationCap,
   Plus,
@@ -20,7 +22,8 @@ function formatEarnings(cents: number) {
   return cents === 0 ? "$0.00" : formatPrice(cents);
 }
 
-// Rates are null when there are no enrollments — show "—" rather than 0%.
+// Rates are null when there is nothing to measure (no enrollments, or no quiz
+// attempts) — show "—" rather than 0%.
 function formatRate(rate: number | null) {
   return rate === null ? "—" : `${Math.round(rate * 100)}%`;
 }
@@ -87,7 +90,7 @@ export function InstructorDashboard({
         </div>
       ) : (
         <div className="space-y-8">
-          <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
             <StatTile
               label="Students"
               value={stats.totals.students.toLocaleString()}
@@ -107,6 +110,16 @@ export function InstructorDashboard({
               label="Avg. lesson progress"
               value={formatRate(stats.totals.averageProgress)}
               icon={<BookOpen className="size-5" />}
+            />
+            <StatTile
+              label="Avg. quiz score"
+              value={formatRate(stats.totals.averageQuizScore)}
+              icon={<ClipboardCheck className="size-5" />}
+            />
+            <StatTile
+              label="Quiz pass rate"
+              value={formatRate(stats.totals.quizPassRate)}
+              icon={<Award className="size-5" />}
             />
           </div>
 
@@ -129,6 +142,12 @@ export function InstructorDashboard({
                     </th>
                     <th className="px-4 py-3 text-right font-medium">
                       Avg. lesson progress
+                    </th>
+                    <th className="px-4 py-3 text-right font-medium">
+                      Avg. quiz score
+                    </th>
+                    <th className="px-4 py-3 text-right font-medium">
+                      Quiz pass rate
                     </th>
                   </tr>
                 </thead>
@@ -157,6 +176,12 @@ export function InstructorDashboard({
                       </td>
                       <td className="px-4 py-3 text-right">
                         {formatRate(course.averageProgress)}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        {formatRate(course.averageQuizScore)}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        {formatRate(course.quizPassRate)}
                       </td>
                     </tr>
                   ))}

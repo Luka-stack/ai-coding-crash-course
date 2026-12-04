@@ -8,6 +8,8 @@ import {
   lessons,
   modules,
   purchases,
+  quizAttempts,
+  quizzes,
 } from "~/db/schema";
 import { and, count, countDistinct, eq, sql, sum } from "drizzle-orm";
 
@@ -18,10 +20,41 @@ import { and, count, countDistinct, eq, sql, sum } from "drizzle-orm";
 // purchase row, counted once regardless of seats).
 // Uses positional parameters (project convention).
 
-// A rate over zero enrollments is undefined, not 0% — return null so the view
-// can show "—".
-function rate(numerator: number, enrollmentCount: number) {
-  return enrollmentCount === 0 ? null : numerator / enrollmentCount;
+// A rate over a zero denominator (no enrollments, or no attempted quizzes) is
+// undefined, not 0% — return null so the view can show "—".
+function rate(numerator: number, denominator: number) {
+  return denominator === 0 ? null : numerator / denominator;
+}
+
+// The raw per-course sums every derived metric is built from. Rows and totals
+// share them, so totals stay pooled (sum of numerators ÷ sum of denominators).
+type MetricSums = {
+  students: number;
+  earnings: number;
+  completed: number;
+  progressSum: number;
+  attemptedPairs: number;
+  bestScoreSum: number;
+  passedPairs: number;
+};
+
+function toMetrics({
+  students,
+  earnings,
+  completed,
+  progressSum,
+  attemptedPairs,
+  bestScoreSum,
+  passedPairs,
+}: MetricSums) {
+  return {
+    students,
+    earnings,
+    completionRate: rate(completed, students),
+    averageProgress: rate(progressSum, students),
+    averageQuizScore: rate(bestScoreSum, attemptedPairs),
+    quizPassRate: rate(passedPairs, attemptedPairs),
+  };
 }
 
 export function getInstructorDashboardStats(instructorId: number) {
@@ -97,6 +130,47 @@ export function getInstructorDashboardStats(instructorId: number) {
     .groupBy(purchases.courseId)
     .as("earnings_totals");
 
+  // Every attempt by an enrolled student at one of the course's quizzes,
+  // ranked within its (student, quiz) pair so rank 1 is the best attempt:
+  // highest score, preferring a passed attempt on a tie.
+  const rankedAttempts = db
+    .select({
+      courseId: modules.courseId,
+      score: quizAttempts.score,
+      passed: quizAttempts.passed,
+      attemptRank: sql<number>`row_number() over (
+          partition by ${quizAttempts.userId}, ${quizAttempts.quizId}
+          order by ${quizAttempts.score} desc, ${quizAttempts.passed} desc
+        )`.as("attempt_rank"),
+    })
+    .from(quizAttempts)
+    .innerJoin(quizzes, eq(quizzes.id, quizAttempts.quizId))
+    .innerJoin(lessons, eq(lessons.id, quizzes.lessonId))
+    .innerJoin(modules, eq(modules.id, lessons.moduleId))
+    .innerJoin(
+      enrollments,
+      and(
+        eq(enrollments.userId, quizAttempts.userId),
+        eq(enrollments.courseId, modules.courseId)
+      )
+    )
+    .as("ranked_attempts");
+
+  // One row per (student, quiz) pair going in, one row per course coming out.
+  const quizStats = db
+    .select({
+      courseId: rankedAttempts.courseId,
+      attemptedPairs: count().as("attempted_pairs"),
+      bestScoreSum: sum(rankedAttempts.score).as("best_score_sum"),
+      passedPairs: sql<number>`sum(${rankedAttempts.passed})`.as(
+        "passed_pairs"
+      ),
+    })
+    .from(rankedAttempts)
+    .where(eq(rankedAttempts.attemptRank, 1))
+    .groupBy(rankedAttempts.courseId)
+    .as("quiz_stats");
+
   const aggregates = db
     .select({
       id: courses.id,
@@ -107,10 +181,14 @@ export function getInstructorDashboardStats(instructorId: number) {
       earnings: sql<number>`coalesce(${earningsTotals.earnings}, 0)`,
       completed: sql<number>`coalesce(${enrollmentStats.completed}, 0)`,
       progressSum: sql<number>`coalesce(${enrollmentStats.progressSum}, 0)`,
+      attemptedPairs: sql<number>`coalesce(${quizStats.attemptedPairs}, 0)`,
+      bestScoreSum: sql<number>`coalesce(${quizStats.bestScoreSum}, 0)`,
+      passedPairs: sql<number>`coalesce(${quizStats.passedPairs}, 0)`,
     })
     .from(courses)
     .leftJoin(enrollmentStats, eq(enrollmentStats.courseId, courses.id))
     .leftJoin(earningsTotals, eq(earningsTotals.courseId, courses.id))
+    .leftJoin(quizStats, eq(quizStats.courseId, courses.id))
     .where(eq(courses.instructorId, instructorId))
     .orderBy(
       sql`case ${courses.status}
@@ -122,28 +200,36 @@ export function getInstructorDashboardStats(instructorId: number) {
     )
     .all();
 
-  const rows = aggregates.map(({ completed, progressSum, ...row }) => ({
-    ...row,
-    completionRate: rate(completed, row.students),
-    averageProgress: rate(progressSum, row.students),
+  const rows = aggregates.map(({ id, title, slug, status, ...sums }) => ({
+    id,
+    title,
+    slug,
+    status,
+    ...toMetrics(sums),
   }));
 
-  const sums = aggregates.reduce(
-    (acc, row) => ({
-      students: acc.students + row.students,
-      earnings: acc.earnings + row.earnings,
-      completed: acc.completed + row.completed,
-      progressSum: acc.progressSum + row.progressSum,
-    }),
-    { students: 0, earnings: 0, completed: 0, progressSum: 0 }
+  const totals = toMetrics(
+    aggregates.reduce<MetricSums>(
+      (acc, row) => ({
+        students: acc.students + row.students,
+        earnings: acc.earnings + row.earnings,
+        completed: acc.completed + row.completed,
+        progressSum: acc.progressSum + row.progressSum,
+        attemptedPairs: acc.attemptedPairs + row.attemptedPairs,
+        bestScoreSum: acc.bestScoreSum + row.bestScoreSum,
+        passedPairs: acc.passedPairs + row.passedPairs,
+      }),
+      {
+        students: 0,
+        earnings: 0,
+        completed: 0,
+        progressSum: 0,
+        attemptedPairs: 0,
+        bestScoreSum: 0,
+        passedPairs: 0,
+      }
+    )
   );
-
-  const totals = {
-    students: sums.students,
-    earnings: sums.earnings,
-    completionRate: rate(sums.completed, sums.students),
-    averageProgress: rate(sums.progressSum, sums.students),
-  };
 
   return { totals, courses: rows };
 }

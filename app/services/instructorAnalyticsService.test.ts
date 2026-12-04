@@ -17,6 +17,7 @@ import { createPurchase, createTeamPurchase } from "./purchaseService";
 import { redeemCoupon } from "./couponService";
 import { enrollUser, markEnrollmentComplete } from "./enrollmentService";
 import { markLessonComplete } from "./progressService";
+import { createQuiz, recordAttempt } from "./quizService";
 
 function createStudent(email: string) {
   return testDb
@@ -92,6 +93,8 @@ describe("instructorAnalyticsService", () => {
           earnings: 0,
           completionRate: null,
           averageProgress: null,
+          averageQuizScore: null,
+          quizPassRate: null,
         },
         courses: [],
       });
@@ -110,6 +113,8 @@ describe("instructorAnalyticsService", () => {
           earnings: 0,
           completionRate: null,
           averageProgress: null,
+          averageQuizScore: null,
+          quizPassRate: null,
         },
       ]);
       expect(stats.totals).toEqual({
@@ -117,6 +122,8 @@ describe("instructorAnalyticsService", () => {
         earnings: 0,
         completionRate: null,
         averageProgress: null,
+        averageQuizScore: null,
+        quizPassRate: null,
       });
     });
 
@@ -311,6 +318,146 @@ describe("instructorAnalyticsService", () => {
         completionRate: null,
         averageProgress: null,
       });
+    });
+  });
+
+  describe("quiz score and pass rate", () => {
+    function addQuiz(courseId: number, passingScore = 0.7) {
+      const [lesson] = addLessons(courseId, 1);
+      return createQuiz(lesson.id, "Quiz", passingScore);
+    }
+
+    it("counts only each student's best attempt for score and pass", () => {
+      const quiz = addQuiz(base.course.id);
+      buyCourse(base.user.id, base.course.id, 1000);
+      recordAttempt(base.user.id, quiz.id, 0.4, false);
+      recordAttempt(base.user.id, quiz.id, 0.9, true);
+      recordAttempt(base.user.id, quiz.id, 0.5, false);
+
+      const stats = getInstructorDashboardStats(base.instructor.id);
+
+      expect(stats.courses[0]).toMatchObject({
+        averageQuizScore: 0.9,
+        quizPassRate: 1,
+      });
+      expect(stats.totals).toMatchObject({
+        averageQuizScore: 0.9,
+        quizPassRate: 1,
+      });
+    });
+
+    it("computes pass rate as the share of (student, quiz) pairs whose best attempt passed", () => {
+      const quiz1 = addQuiz(base.course.id);
+      const quiz2 = addQuiz(base.course.id);
+      const other = createStudent("other@example.com");
+      buyCourse(base.user.id, base.course.id, 1000);
+      buyCourse(other.id, base.course.id, 1000);
+      recordAttempt(base.user.id, quiz1.id, 0.8, true);
+      recordAttempt(base.user.id, quiz2.id, 0.6, false);
+      recordAttempt(other.id, quiz1.id, 0.5, false);
+      recordAttempt(other.id, quiz1.id, 0.3, false);
+      // other never attempted quiz2 — not a pair.
+
+      const stats = getInstructorDashboardStats(base.instructor.id);
+
+      // Pairs: (user, q1)=0.8 pass, (user, q2)=0.6 fail, (other, q1)=0.5 fail
+      expect(stats.courses[0].quizPassRate).toBeCloseTo(1 / 3);
+      expect(stats.courses[0].averageQuizScore).toBeCloseTo(1.9 / 3);
+    });
+
+    it("returns null quiz metrics for a course with no quizzes", () => {
+      buyCourse(base.user.id, base.course.id, 1000);
+
+      const stats = getInstructorDashboardStats(base.instructor.id);
+
+      expect(stats.courses[0]).toMatchObject({
+        averageQuizScore: null,
+        quizPassRate: null,
+      });
+      expect(stats.totals).toMatchObject({
+        averageQuizScore: null,
+        quizPassRate: null,
+      });
+    });
+
+    it("returns null quiz metrics for a course whose quizzes have no attempts", () => {
+      addQuiz(base.course.id);
+      buyCourse(base.user.id, base.course.id, 1000);
+
+      const stats = getInstructorDashboardStats(base.instructor.id);
+
+      expect(stats.courses[0]).toMatchObject({
+        averageQuizScore: null,
+        quizPassRate: null,
+      });
+      expect(stats.totals).toMatchObject({
+        averageQuizScore: null,
+        quizPassRate: null,
+      });
+    });
+
+    it("reports a course without attempts as null while totals use the courses that have them", () => {
+      const second = createCourse(
+        base.instructor.id,
+        "second",
+        schema.CourseStatus.Published
+      );
+      const quiz = addQuiz(base.course.id);
+      addQuiz(second.id);
+      buyCourse(base.user.id, base.course.id, 1000);
+      buyCourse(base.user.id, second.id, 1000);
+      recordAttempt(base.user.id, quiz.id, 0.8, true);
+
+      const stats = getInstructorDashboardStats(base.instructor.id);
+
+      expect(stats.courses.find((c) => c.id === second.id)).toMatchObject({
+        averageQuizScore: null,
+        quizPassRate: null,
+      });
+      expect(stats.totals).toMatchObject({
+        averageQuizScore: 0.8,
+        quizPassRate: 1,
+      });
+    });
+
+    it("ignores attempts by students not enrolled in the course", () => {
+      const quiz = addQuiz(base.course.id);
+      const outsider = createStudent("outsider@example.com");
+      recordAttempt(outsider.id, quiz.id, 0.2, false);
+
+      const stats = getInstructorDashboardStats(base.instructor.id);
+
+      expect(stats.courses[0]).toMatchObject({
+        averageQuizScore: null,
+        quizPassRate: null,
+      });
+    });
+
+    it("pools totals across (student, quiz) pairs rather than averaging per-course rates", () => {
+      const second = createCourse(
+        base.instructor.id,
+        "second",
+        schema.CourseStatus.Published
+      );
+      const smallQuiz = addQuiz(base.course.id);
+      const bigQuiz = addQuiz(second.id);
+
+      // Small course: 1 pair, score 1.0, passed.
+      buyCourse(base.user.id, base.course.id, 1000);
+      recordAttempt(base.user.id, smallQuiz.id, 1, true);
+      // Second course: 3 pairs, score 0.2, failed.
+      ["a", "b", "c"].forEach((n) => {
+        const s = createStudent(`${n}@example.com`);
+        buyCourse(s.id, second.id, 1000);
+        recordAttempt(s.id, bigQuiz.id, 0.2, false);
+      });
+
+      const stats = getInstructorDashboardStats(base.instructor.id);
+
+      // Pooled: (1.0 + 3 × 0.2) / 4 = 0.4; 1 of 4 passed.
+      // A per-course average would give 0.6 and 0.5.
+      expect(stats.totals.averageQuizScore).toBeCloseTo(0.4);
+      expect(stats.totals.quizPassRate).toBe(0.25);
     });
   });
 });
