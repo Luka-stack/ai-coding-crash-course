@@ -15,7 +15,8 @@ vi.mock("~/db", () => ({
 import { getInstructorDashboardStats } from "./instructorAnalyticsService";
 import { createPurchase, createTeamPurchase } from "./purchaseService";
 import { redeemCoupon } from "./couponService";
-import { enrollUser } from "./enrollmentService";
+import { enrollUser, markEnrollmentComplete } from "./enrollmentService";
+import { markLessonComplete } from "./progressService";
 
 function createStudent(email: string) {
   return testDb
@@ -58,6 +59,21 @@ function buyCourse(userId: number, courseId: number, amountPaid: number) {
   enrollUser(userId, courseId, false, true);
 }
 
+function addLessons(courseId: number, n: number) {
+  const mod = testDb
+    .insert(schema.modules)
+    .values({ courseId, title: "Module", position: 1 })
+    .returning()
+    .get();
+  return Array.from({ length: n }, (_, i) =>
+    testDb
+      .insert(schema.lessons)
+      .values({ moduleId: mod.id, title: `Lesson ${i + 1}`, position: i + 1 })
+      .returning()
+      .get()
+  );
+}
+
 describe("instructorAnalyticsService", () => {
   beforeEach(() => {
     testDb = createTestDb();
@@ -71,7 +87,12 @@ describe("instructorAnalyticsService", () => {
       const stats = getInstructorDashboardStats(other.id);
 
       expect(stats).toEqual({
-        totals: { students: 0, earnings: 0 },
+        totals: {
+          students: 0,
+          earnings: 0,
+          completionRate: null,
+          averageProgress: null,
+        },
         courses: [],
       });
     });
@@ -87,9 +108,16 @@ describe("instructorAnalyticsService", () => {
           status: schema.CourseStatus.Published,
           students: 0,
           earnings: 0,
+          completionRate: null,
+          averageProgress: null,
         },
       ]);
-      expect(stats.totals).toEqual({ students: 0, earnings: 0 });
+      expect(stats.totals).toEqual({
+        students: 0,
+        earnings: 0,
+        completionRate: null,
+        averageProgress: null,
+      });
     });
 
     it("counts a team purchase's earnings once and only redeemed seats as students", () => {
@@ -110,7 +138,7 @@ describe("instructorAnalyticsService", () => {
       const stats = getInstructorDashboardStats(base.instructor.id);
 
       expect(stats.courses[0]).toMatchObject({ students: 2, earnings: 50000 });
-      expect(stats.totals).toEqual({ students: 2, earnings: 50000 });
+      expect(stats.totals).toMatchObject({ students: 2, earnings: 50000 });
     });
 
     it("counts what a PPP-discounted buyer actually paid", () => {
@@ -123,7 +151,7 @@ describe("instructorAnalyticsService", () => {
       const stats = getInstructorDashboardStats(base.instructor.id);
 
       expect(stats.courses[0]).toMatchObject({ students: 2, earnings: 13000 });
-      expect(stats.totals).toEqual({ students: 2, earnings: 13000 });
+      expect(stats.totals).toMatchObject({ students: 2, earnings: 13000 });
     });
 
     it("includes only the given instructor's courses", () => {
@@ -139,7 +167,7 @@ describe("instructorAnalyticsService", () => {
       const stats = getInstructorDashboardStats(base.instructor.id);
 
       expect(stats.courses.map((c) => c.id)).toEqual([base.course.id]);
-      expect(stats.totals).toEqual({ students: 1, earnings: 2500 });
+      expect(stats.totals).toMatchObject({ students: 1, earnings: 2500 });
     });
 
     it("includes courses of every status, sorted published → draft → archived", () => {
@@ -169,7 +197,7 @@ describe("instructorAnalyticsService", () => {
         [draft.id, schema.CourseStatus.Draft],
         [archived.id, schema.CourseStatus.Archived],
       ]);
-      expect(stats.totals).toEqual({ students: 2, earnings: 5500 });
+      expect(stats.totals).toMatchObject({ students: 2, earnings: 5500 });
     });
 
     it("pools totals across all courses", () => {
@@ -185,7 +213,104 @@ describe("instructorAnalyticsService", () => {
 
       const stats = getInstructorDashboardStats(base.instructor.id);
 
-      expect(stats.totals).toEqual({ students: 3, earnings: 6000 });
+      expect(stats.totals).toMatchObject({ students: 3, earnings: 6000 });
+    });
+  });
+
+  describe("completion rate and lesson progress", () => {
+    it("computes completion rate as completed enrollments over enrollments", () => {
+      const students = ["a", "b", "c", "d"].map((n) =>
+        createStudent(`${n}@example.com`)
+      );
+      students.forEach((s) => buyCourse(s.id, base.course.id, 1000));
+      markEnrollmentComplete(students[0].id, base.course.id);
+
+      const stats = getInstructorDashboardStats(base.instructor.id);
+
+      expect(stats.courses[0].completionRate).toBe(0.25);
+      expect(stats.totals.completionRate).toBe(0.25);
+    });
+
+    it("averages each enrollment's completed lessons over the course's lessons", () => {
+      const lessons = addLessons(base.course.id, 4);
+      const halfway = createStudent("half@example.com");
+      const notStarted = createStudent("none@example.com");
+      buyCourse(halfway.id, base.course.id, 1000);
+      buyCourse(notStarted.id, base.course.id, 1000);
+      markLessonComplete(halfway.id, lessons[0].id);
+      markLessonComplete(halfway.id, lessons[1].id);
+
+      const stats = getInstructorDashboardStats(base.instructor.id);
+
+      // (50% + 0%) / 2
+      expect(stats.courses[0].averageProgress).toBe(0.25);
+      expect(stats.totals.averageProgress).toBe(0.25);
+    });
+
+    it("counts a completed enrollment as 100% even after the course gains lessons", () => {
+      const lessons = addLessons(base.course.id, 2);
+      buyCourse(base.user.id, base.course.id, 1000);
+      lessons.forEach((l) => markLessonComplete(base.user.id, l.id));
+      markEnrollmentComplete(base.user.id, base.course.id);
+      addLessons(base.course.id, 2);
+
+      const stats = getInstructorDashboardStats(base.instructor.id);
+
+      expect(stats.courses[0].averageProgress).toBe(1);
+    });
+
+    it("never reports progress above 100%", () => {
+      const lessons = addLessons(base.course.id, 2);
+      buyCourse(base.user.id, base.course.id, 1000);
+      lessons.forEach((l) => markLessonComplete(base.user.id, l.id));
+      // lesson_progress has no unique (user, lesson) constraint, so a
+      // duplicate completion row can exist.
+      testDb
+        .insert(schema.lessonProgress)
+        .values({
+          userId: base.user.id,
+          lessonId: lessons[0].id,
+          status: schema.LessonProgressStatus.Completed,
+          completedAt: new Date().toISOString(),
+        })
+        .run();
+
+      const stats = getInstructorDashboardStats(base.instructor.id);
+
+      expect(stats.courses[0].averageProgress).toBe(1);
+      expect(stats.totals.averageProgress).toBe(1);
+    });
+
+    it("pools totals across enrollments rather than averaging per-course rates", () => {
+      const big = createCourse(
+        base.instructor.id,
+        "big",
+        schema.CourseStatus.Published
+      );
+      const empty = createCourse(
+        base.instructor.id,
+        "empty",
+        schema.CourseStatus.Published
+      );
+      addLessons(big.id, 2);
+
+      // Small course: 1 enrollment, completed → 100% / 100%.
+      buyCourse(base.user.id, base.course.id, 1000);
+      markEnrollmentComplete(base.user.id, base.course.id);
+      // Big course: 3 enrollments, none started → 0% / 0%.
+      ["a", "b", "c"].forEach((n) =>
+        buyCourse(createStudent(`${n}@example.com`).id, big.id, 1000)
+      );
+
+      const stats = getInstructorDashboardStats(base.instructor.id);
+
+      // Pooled: 1 of 4 enrollments. A per-course average would give 0.5.
+      expect(stats.totals.completionRate).toBe(0.25);
+      expect(stats.totals.averageProgress).toBe(0.25);
+      expect(stats.courses.find((c) => c.id === empty.id)).toMatchObject({
+        completionRate: null,
+        averageProgress: null,
+      });
     });
   });
 });

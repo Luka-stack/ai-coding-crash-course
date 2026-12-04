@@ -1,5 +1,12 @@
 import { Link } from "react-router";
-import { DollarSign, GraduationCap, Plus, Users } from "lucide-react";
+import {
+  BookOpen,
+  CircleCheck,
+  DollarSign,
+  GraduationCap,
+  Plus,
+  Users,
+} from "lucide-react";
 import { Button } from "~/components/ui/button";
 import { Card, CardContent } from "~/components/ui/card";
 import { CourseStatusBadge } from "~/components/course-status-badge";
@@ -11,6 +18,11 @@ type InstructorDashboardStats = ReturnType<typeof getInstructorDashboardStats>;
 // formatPrice renders 0 as "Free", which reads wrong for earnings.
 function formatEarnings(cents: number) {
   return cents === 0 ? "$0.00" : formatPrice(cents);
+}
+
+// Rates are null when there are no enrollments — show "—" rather than 0%.
+function formatRate(rate: number | null) {
+  return rate === null ? "—" : `${Math.round(rate * 100)}%`;
 }
 
 function StatTile({
@@ -75,7 +87,7 @@ export function InstructorDashboard({
         </div>
       ) : (
         <div className="space-y-8">
-          <div className="grid gap-6 sm:grid-cols-2">
+          <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
             <StatTile
               label="Students"
               value={stats.totals.students.toLocaleString()}
@@ -85,6 +97,16 @@ export function InstructorDashboard({
               label="Earnings"
               value={formatEarnings(stats.totals.earnings)}
               icon={<DollarSign className="size-5" />}
+            />
+            <StatTile
+              label="Completion rate"
+              value={formatRate(stats.totals.completionRate)}
+              icon={<CircleCheck className="size-5" />}
+            />
+            <StatTile
+              label="Avg. lesson progress"
+              value={formatRate(stats.totals.averageProgress)}
+              icon={<BookOpen className="size-5" />}
             />
           </div>
 
@@ -101,6 +123,12 @@ export function InstructorDashboard({
                     </th>
                     <th className="px-4 py-3 text-right font-medium">
                       Earnings
+                    </th>
+                    <th className="px-4 py-3 text-right font-medium">
+                      Completion rate
+                    </th>
+                    <th className="px-4 py-3 text-right font-medium">
+                      Avg. lesson progress
                     </th>
                   </tr>
                 </thead>
@@ -123,6 +151,12 @@ export function InstructorDashboard({
                       </td>
                       <td className="px-4 py-3 text-right">
                         {formatEarnings(course.earnings)}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        {formatRate(course.completionRate)}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        {formatRate(course.averageProgress)}
                       </td>
                     </tr>
                   ))}
